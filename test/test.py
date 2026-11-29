@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Cocotb test for tt_um_priyaasuti_sea / SEA_{24,4}.
+# Cocotb test for the SEA cipher, SEA_{48,8} (set B = 4 for SEA_{24,4}).
 # Expected values come from sea_ref.py, a literal model of the CARDIS 2006 spec.
 #
 # Timing note: inputs are driven, and outputs sampled, 1 us AFTER each rising
@@ -15,11 +15,11 @@ from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 from sea_ref import join_words, sea
 
-B = 4
+B = 8
 N = 6 * B          # block / key size in bits
 H = N // 2
 
-SIN, SHIFT, START = 0x01, 0x02, 0x04   # ui_in bits
+SIN, SHIFT, START, DEC = 0x01, 0x02, 0x04, 0x08   # ui_in bits
 
 
 async def tick(dut):
@@ -67,11 +67,11 @@ async def wait_done(dut, limit=200):
     assert False, "done never asserted"
 
 
-async def encrypt(dut, key, pt):
-    """Run one encryption; return (key_regs_stream, state_stream)."""
+async def run_op(dut, key, block, dec=False):
+    """Run one encryption (or decryption); return (key_regs_stream, state_stream)."""
     await shift_in(dut, key)
-    await shift_in(dut, pt)
-    dut.ui_in.value = START
+    await shift_in(dut, block)
+    dut.ui_in.value = START | (DEC if dec else 0)
     await tick(dut)
     dut.ui_in.value = 0
     await wait_done(dut)
@@ -80,8 +80,12 @@ async def encrypt(dut, key, pt):
     return keyregs, state
 
 
-def expected(key, pt):
-    c, (l, r), (kl, kr) = sea(pt, key, B)
+def swap_halves(x):
+    return ((x & (2**H - 1)) << H) | (x >> H)
+
+
+def expected(key, pt, decrypt=False):
+    c, (l, r), (kl, kr) = sea(pt, key, B, decrypt=decrypt)
     # stream order out of the chain is L_nr & R_nr; ciphertext C = R_nr & L_nr
     return c, (l << H) | r, (join_words(kl, B) << H) | join_words(kr, B)
 
@@ -90,22 +94,22 @@ def expected(key, pt):
 async def test_known_and_random(dut):
     await reset(dut)
     rnd = random.Random(7)
-    vecs = [(0, 0), (0xFFFFFF, 0xFFFFFF), (0x123456, 0xABCDEF)]
+    vecs = [(0, 0), (2**N - 1, 2**N - 1), (0x123456789ABC, 0xABCDEF012345)]
     vecs += [(rnd.getrandbits(N), rnd.getrandbits(N)) for _ in range(30)]
     for key, pt in vecs:
         c, hw, kregs = expected(key, pt)
-        got_k, got = await encrypt(dut, key, pt)
-        assert got == hw, f"K={key:06x} P={pt:06x}: got {got:06x} exp {hw:06x}"
+        got_k, got = await run_op(dut, key, pt)
+        assert got == hw, f"K={key:0{N // 4}x} P={pt:0{N // 4}x}: got {got:0{N // 4}x} exp {hw:0{N // 4}x}"
         assert got_k == kregs, "key registers not restored"
         # ciphertext as defined in the paper = halves swapped
-        assert ((got & (2**H - 1)) << H | got >> H) == c
+        assert swap_halves(got) == c
 
 
 @cocotb.test()
 async def test_busy_ignores_inputs(dut):
     """Shifting / start while busy must not disturb a running encryption."""
     await reset(dut)
-    key, pt = 0x0F1E2D, 0x3C4B5A
+    key, pt = 0x0F1E2D3C4B5A, 0x6978879695A4
     c, hw, _ = expected(key, pt)
     await shift_in(dut, key)
     await shift_in(dut, pt)
@@ -118,3 +122,30 @@ async def test_busy_ignores_inputs(dut):
     await wait_done(dut, 100)
     await shift_out(dut)                      # key regs
     assert await shift_out(dut) == hw
+
+
+@cocotb.test()
+async def test_decrypt_vs_model(dut):
+    """Decrypt mode against the reference model's decryption."""
+    await reset(dut)
+    rnd = random.Random(11)
+    vecs = [(0, 0), (2**N - 1, 2**N - 1), (0x123456789ABC, 0x043337043337)]
+    vecs += [(rnd.getrandbits(N), rnd.getrandbits(N)) for _ in range(30)]
+    for key, ct in vecs:
+        _, hw, kregs = expected(key, ct, decrypt=True)
+        got_k, got = await run_op(dut, key, ct, dec=True)
+        assert got == hw, f"K={key:0{N // 4}x} C={ct:0{N // 4}x}: got {got:0{N // 4}x} exp {hw:0{N // 4}x}"
+        assert got_k == kregs, "key registers not restored"
+
+
+@cocotb.test()
+async def test_roundtrip_on_chip(dut):
+    """Encrypt on the chip, feed the ciphertext back in decrypt mode."""
+    await reset(dut)
+    rnd = random.Random(23)
+    for _ in range(30):
+        key, pt = rnd.getrandbits(N), rnd.getrandbits(N)
+        _, stream = await run_op(dut, key, pt)             # stream = L_nr & R_nr
+        ct = swap_halves(stream)                            # SEA ciphertext C
+        _, dstream = await run_op(dut, key, ct, dec=True)
+        assert swap_halves(dstream) == pt, f"roundtrip failed K={key:0{N // 4}x} P={pt:0{N // 4}x}"
