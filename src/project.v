@@ -1,9 +1,9 @@
 /*
- * SEA_{6b,b} block cipher -- encrypt only, one round per clock cycle,
+ * SEA_{6b,b} block cipher -- encrypt and decrypt, one round per clock cycle,
  * serial load / serial read-out.  Tiny Tapeout (Sky130) top level.
  *
- * Default b = 4  ->  SEA_{24,4}: 24-bit block, 24-bit key, nr = 29 rounds.
- * Set B = 8 for SEA_{48,8} (nr = 51) if the area budget allows.
+ * This build: b = 8  ->  SEA_{48,8}: 48-bit block, 48-bit key, nr = 51 rounds.
+ * (b = 4 gives the smaller SEA_{24,4}, nr = 29, 24-bit block/key.)
  *
  * Spec: Standaert, Piret, Gershenfeld, Quisquater, "SEA: a Scalable
  * Encryption Algorithm for Small Embedded Applications", CARDIS 2006.
@@ -22,7 +22,8 @@ module sea_core #(
     input  wire       rst_n,
     input  wire       sin,                  // serial data in  (MSB first)
     input  wire       shift_en,             // 1 = shift chain by one bit
-    input  wire       start,                // 1 = begin encryption
+    input  wire       start,                // 1 = begin operation
+    input  wire       dec,                  // 0 = encrypt, 1 = decrypt (sampled at start)
     output wire       sout,                 // serial data out (MSB first)
     output wire       busy,
     output wire       done,
@@ -37,7 +38,7 @@ module sea_core #(
     // ---- state: one 4W-bit shift chain {KL, KR, L, R} ---------------------
     reg [W-1:0] L, R, KL, KR;
     reg [CW-1:0] cnt;                                   // round number 1..NR
-    reg run, fin;
+    reg run, fin, decm;
 
     // ---- word-vector primitives (3 words of B bits, word 0 = LSB) ---------
     function [W-1:0] addw(input [W-1:0] x, input [W-1:0] y);   // word-wise mod 2^B
@@ -67,13 +68,20 @@ module sea_core #(
         wr = { x[2*B-1:B], x[B-1:0], x[3*B-1:2*B] };           // y1=x0 y2=x1 y0=x2
     endfunction
 
+    function [W-1:0] wri(input [W-1:0] x);                     // inverse word rotation
+        wri = { x[B-1:0], x[3*B-1:2*B], x[2*B-1:B] };          // y2=x0 y1=x2 y0=x1
+    endfunction
+
     // ---- round-key constant C(i): i for i<=M, nr-i afterwards -------------
     wire [B-1:0] cword = (cnt <= M) ? cnt : (NR - cnt);
 
-    // ---- encryption round: R' = R(L) ^ r(S(R + K)), L' = R ----------------
-    // key = KR while i<=M, KL afterwards (key halves are swapped after round M)
+    // ---- encryption round: R' = R(L) ^ r(S(R + K)),   L' = R
+    // ---- decryption round: R' = R^-1(L ^ r(S(R + K))), L' = R
+    // key = KR while i<=M, KL afterwards (key halves are swapped after round M).
+    // The key schedule and key order are identical for both directions.
     wire [W-1:0] ek = (cnt > M) ? KL : KR;
-    wire [W-1:0] Rn = wr(L) ^ rb(sb(addw(R, ek)));
+    wire [W-1:0] fe = rb(sb(addw(R, ek)));
+    wire [W-1:0] Rn = decm ? wri(L ^ fe) : (wr(L) ^ fe);
 
     // ---- key round: KR' = KL ^ R(r(S(KR + C))), KL' = KR -------------------
     wire [W-1:0] KRn = KL ^ wr(rb(sb(addw(KR, {{(2*B){1'b0}}, cword}))));
@@ -95,14 +103,14 @@ module sea_core #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            run <= 1'b0; fin <= 1'b0; cnt <= {CW{1'b0}};
+            run <= 1'b0; fin <= 1'b0; decm <= 1'b0; cnt <= {CW{1'b0}};
         end else if (run) begin
             if (cnt == NR) begin run <= 1'b0; fin <= 1'b1; end
             else           cnt <= cnt + 1'b1;
         end else if (shift_en) begin
             fin <= 1'b0;
         end else if (start) begin
-            run <= 1'b1; fin <= 1'b0; cnt <= {{(CW-1){1'b0}}, 1'b1};
+            run <= 1'b1; fin <= 1'b0; decm <= dec; cnt <= {{(CW-1){1'b0}}, 1'b1};
         end
     end
 
@@ -116,15 +124,16 @@ endmodule
 // Tiny Tapeout top level
 //
 //  ui_in[0] sin       serial data in (MSB first)
-//  ui_in[1] shift_en  1 = shift the 4*W-bit chain one position per clock
-//  ui_in[2] start     pulse (while shift_en = 0) to start encryption
+//  ui_in[1] shift_en  1 = shift the 96-bit chain one position per clock
+//  ui_in[2] start     pulse (while shift_en = 0) to start the operation
+//  ui_in[3] dec       0 = encrypt, 1 = decrypt (sampled when start is pulsed)
 //
 //  uo_out[0] sout     serial data out (chain MSB)
 //  uo_out[1] busy
 //  uo_out[2] done
-//  uo_out[7:3] round counter (debug)
+//  uo_out[7:3] round counter bits [4:0] (debug; counter is 6 bits wide, nr = 51)
 // ---------------------------------------------------------------------------
-module tt_um_sea_cipher (
+module tt_um_priyaasuti_sea (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
     input  wire [7:0] uio_in,
@@ -136,9 +145,9 @@ module tt_um_sea_cipher (
 );
     wire [5:0] rnd;
 
-    sea_core #(.B(4)) u_core (
+    sea_core #(.B(8)) u_core (
         .clk(clk), .rst_n(rst_n),
-        .sin(ui_in[0]), .shift_en(ui_in[1]), .start(ui_in[2]),
+        .sin(ui_in[0]), .shift_en(ui_in[1]), .start(ui_in[2]), .dec(ui_in[3]),
         .sout(uo_out[0]), .busy(uo_out[1]), .done(uo_out[2]),
         .rnd(rnd)
     );
@@ -147,5 +156,5 @@ module tt_um_sea_cipher (
     assign uio_out = 8'h00;
     assign uio_oe  = 8'h00;
 
-    wire _unused = &{ena, uio_in, ui_in[7:3], rnd[5], 1'b0};
+    wire _unused = &{ena, uio_in, ui_in[7:4], rnd[5], 1'b0};
 endmodule
