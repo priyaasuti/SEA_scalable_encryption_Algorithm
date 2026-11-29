@@ -1,27 +1,151 @@
 /*
- * Copyright (c) 2024 Your Name
+ * SEA_{6b,b} block cipher -- encrypt only, one round per clock cycle,
+ * serial load / serial read-out.  Tiny Tapeout (Sky130) top level.
+ *
+ * Default b = 4  ->  SEA_{24,4}: 24-bit block, 24-bit key, nr = 29 rounds.
+ * Set B = 8 for SEA_{48,8} (nr = 51) if the area budget allows.
+ *
+ * Spec: Standaert, Piret, Gershenfeld, Quisquater, "SEA: a Scalable
+ * Encryption Algorithm for Small Embedded Applications", CARDIS 2006.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
-
 `default_nettype none
 
-module tt_um_example (
-    input  wire [7:0] ui_in,    // Dedicated inputs
-    output wire [7:0] uo_out,   // Dedicated outputs
-    input  wire [7:0] uio_in,   // IOs: Input path
-    output wire [7:0] uio_out,  // IOs: Output path
-    output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered, so you can ignore it
-    input  wire       clk,      // clock
-    input  wire       rst_n     // reset_n - low to reset
+// ---------------------------------------------------------------------------
+// Core
+// ---------------------------------------------------------------------------
+module sea_core #(
+    parameter B = 4                         // word size; block = key = 6*B bits
+) (
+    input  wire       clk,
+    input  wire       rst_n,
+    input  wire       sin,                  // serial data in  (MSB first)
+    input  wire       shift_en,             // 1 = shift chain by one bit
+    input  wire       start,                // 1 = begin encryption
+    output wire       sout,                 // serial data out (MSB first)
+    output wire       busy,
+    output wire       done,
+    output wire [5:0] rnd                   // current round number (debug)
 );
+    localparam W  = 3 * B;                              // bits per half block
+    localparam NR0 = (3 * 6 * B) / 4 + 2 * (3 + B / 2); // paper, sec. 3.3
+    localparam NR = (NR0 % 2) ? NR0 : NR0 + 1;          // nr must be odd
+    localparam M  = NR / 2;                             // floor(nr/2)
+    localparam CW = $clog2(NR + 1);                     // round counter width
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+    // ---- state: one 4W-bit shift chain {KL, KR, L, R} ---------------------
+    reg [W-1:0] L, R, KL, KR;
+    reg [CW-1:0] cnt;                                   // round number 1..NR
+    reg run, fin;
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
+    // ---- word-vector primitives (3 words of B bits, word 0 = LSB) ---------
+    function [W-1:0] addw(input [W-1:0] x, input [W-1:0] y);   // word-wise mod 2^B
+        addw = { x[3*B-1:2*B] + y[3*B-1:2*B],
+                 x[2*B-1:B]   + y[2*B-1:B],
+                 x[B-1:0]     + y[B-1:0] };
+    endfunction
 
+    function [W-1:0] sb(input [W-1:0] x);                      // bit-sliced S-box
+        reg [B-1:0] a, b, c;
+        begin
+            a = x[B-1:0]; b = x[2*B-1:B]; c = x[3*B-1:2*B];
+            a = (c & b) ^ a;
+            b = (c & a) ^ b;
+            c = (a | b) ^ c;
+            sb = {c, b, a};
+        end
+    endfunction
+
+    function [W-1:0] rb(input [W-1:0] x);                      // bit rotation r
+        rb = { {x[3*B-2:2*B], x[3*B-1]},                       // word 2: rol 1
+                x[2*B-1:B],                                    // word 1: unchanged
+               {x[0], x[B-1:1]} };                             // word 0: ror 1
+    endfunction
+
+    function [W-1:0] wr(input [W-1:0] x);                      // word rotation R
+        wr = { x[2*B-1:B], x[B-1:0], x[3*B-1:2*B] };           // y1=x0 y2=x1 y0=x2
+    endfunction
+
+    // ---- round-key constant C(i): i for i<=M, nr-i afterwards -------------
+    wire [B-1:0] cword = (cnt <= M) ? cnt : (NR - cnt);
+
+    // ---- encryption round: R' = R(L) ^ r(S(R + K)), L' = R ----------------
+    // key = KR while i<=M, KL afterwards (key halves are swapped after round M)
+    wire [W-1:0] ek = (cnt > M) ? KL : KR;
+    wire [W-1:0] Rn = wr(L) ^ rb(sb(addw(R, ek)));
+
+    // ---- key round: KR' = KL ^ R(r(S(KR + C))), KL' = KR -------------------
+    wire [W-1:0] KRn = KL ^ wr(rb(sb(addw(KR, {{(2*B){1'b0}}, cword}))));
+    wire         swap = (cnt == M);                            // switch KL/KR after key round M
+
+    // ---- sequential ---------------------------------------------------------
+    always @(posedge clk) begin
+        if (run) begin
+            L <= R;
+            R <= Rn;
+            if (cnt != NR) begin                               // no key round after the last round
+                KL <= swap ? KRn : KR;
+                KR <= swap ? KR  : KRn;
+            end
+        end else if (shift_en) begin
+            {KL, KR, L, R} <= {KL[W-2:0], KR, L, R, sin};      // 1-bit left shift of the chain
+        end
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            run <= 1'b0; fin <= 1'b0; cnt <= {CW{1'b0}};
+        end else if (run) begin
+            if (cnt == NR) begin run <= 1'b0; fin <= 1'b1; end
+            else           cnt <= cnt + 1'b1;
+        end else if (shift_en) begin
+            fin <= 1'b0;
+        end else if (start) begin
+            run <= 1'b1; fin <= 1'b0; cnt <= {{(CW-1){1'b0}}, 1'b1};
+        end
+    end
+
+    assign sout = KL[W-1];
+    assign busy = run;
+    assign done = fin;
+    assign rnd  = cnt;
+endmodule
+
+// ---------------------------------------------------------------------------
+// Tiny Tapeout top level
+//
+//  ui_in[0] sin       serial data in (MSB first)
+//  ui_in[1] shift_en  1 = shift the 4*W-bit chain one position per clock
+//  ui_in[2] start     pulse (while shift_en = 0) to start encryption
+//
+//  uo_out[0] sout     serial data out (chain MSB)
+//  uo_out[1] busy
+//  uo_out[2] done
+//  uo_out[7:3] round counter (debug)
+// ---------------------------------------------------------------------------
+module tt_um_sea_cipher (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
+);
+    wire [5:0] rnd;
+
+    sea_core #(.B(4)) u_core (
+        .clk(clk), .rst_n(rst_n),
+        .sin(ui_in[0]), .shift_en(ui_in[1]), .start(ui_in[2]),
+        .sout(uo_out[0]), .busy(uo_out[1]), .done(uo_out[2]),
+        .rnd(rnd)
+    );
+
+    assign uo_out[7:3] = rnd[4:0];
+    assign uio_out = 8'h00;
+    assign uio_oe  = 8'h00;
+
+    wire _unused = &{ena, uio_in, ui_in[7:3], rnd[5], 1'b0};
 endmodule
