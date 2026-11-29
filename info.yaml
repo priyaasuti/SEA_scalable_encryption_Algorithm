@@ -3,7 +3,7 @@ project:
   title:        "SEA-24/4 Lightweight Block Cipher"
   author:       "Priya Chandrakant Asuti, Manasvi Bhat K, Riya Vijayanand Naik, Dr. Eleena Mohapatra"            # <-- edit
   discord:      ""                     # optional
-  description:  "Scalable Encryption Algorithm SEA(24,4): 24-bit block/key Feistel cipher, 1 round/clock, serial I/O"
+  description: "Scalable Encryption Algorithm SEA(48,8): 48-bit block/key Feistel cipher, 1 round/clock, encrypt and decrypt, serial I/O"
   language:     "Verilog"
   clock_hz:     10000000
 
@@ -20,7 +20,7 @@ pinout:
   ui[0]: "SIN: serial data in (MSB first)"
   ui[1]: "SHIFT_EN: shift the 48-bit chain one bit per clock"
   ui[2]: "START: pulse (with SHIFT_EN=0) to start encryption"
-  ui[3]: ""
+  ui[3]: "DEC: 0 = encrypt, 1 = decrypt (sampled at START)"
   ui[4]: ""
   ui[5]: ""
   ui[6]: ""
