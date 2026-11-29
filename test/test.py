@@ -1,40 +1,109 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
+# Cocotb test for tt_um_sea_cipher (SEA_{24,4}).
+# Expected values come from sea_ref.py, a literal model of the CARDIS 2006 spec.
+
+import random
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
+from sea_ref import join_words, sea
 
-@cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+B = 4
+N = 6 * B          # block / key size in bits
+H = N // 2
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
-    cocotb.start_soon(clock.start())
+SIN, SHIFT, START = 0x01, 0x02, 0x04   # ui_in bits
 
-    # Reset
-    dut._log.info("Reset")
+
+async def shift_in(dut, value):
+    """Shift an N-bit value into the chain, MSB first."""
+    for j in range(N - 1, -1, -1):
+        dut.ui_in.value = SHIFT | ((value >> j) & 1)
+        await ClockCycles(dut.clk, 1)
+    dut.ui_in.value = 0
+
+
+async def shift_out(dut):
+    """Shift N bits out of the chain, MSB first (sout = uo_out[0])."""
+    value = 0
+    for _ in range(N):
+        await cocotb.triggers.ReadOnly()
+        value = (value << 1) | int(dut.uo_out.value) & 1
+        await cocotb.triggers.NextTimeStep()
+        dut.ui_in.value = SHIFT
+        await ClockCycles(dut.clk, 1)
+    dut.ui_in.value = 0
+    return value
+
+
+async def reset(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, unit="us").start())
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 2)
 
-    dut._log.info("Test project behavior")
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
-
-    # Wait for one clock cycle to see the output values
+async def encrypt(dut, key, pt):
+    """Run one encryption; return (key_regs_stream, state_stream)."""
+    await shift_in(dut, key)
+    await shift_in(dut, pt)
+    dut.ui_in.value = START
     await ClockCycles(dut.clk, 1)
+    dut.ui_in.value = 0
+    for _ in range(200):
+        await ClockCycles(dut.clk, 1)
+        if int(dut.uo_out.value) & 0x04:      # done
+            break
+    else:
+        assert False, "done never asserted"
+    keyregs = await shift_out(dut)
+    state = await shift_out(dut)
+    return keyregs, state
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+def expected(key, pt):
+    c, (l, r), (kl, kr) = sea(pt, key, B)
+    # stream order out of the chain is L_nr & R_nr; ciphertext C = R_nr & L_nr
+    return c, (l << H) | r, (join_words(kl, B) << H) | join_words(kr, B)
+
+
+@cocotb.test()
+async def test_known_and_random(dut):
+    await reset(dut)
+    rnd = random.Random(7)
+    vecs = [(0, 0), (0xFFFFFF, 0xFFFFFF), (0x123456, 0xABCDEF)]
+    vecs += [(rnd.getrandbits(N), rnd.getrandbits(N)) for _ in range(30)]
+    for key, pt in vecs:
+        c, hw, kregs = expected(key, pt)
+        got_k, got = await encrypt(dut, key, pt)
+        assert got == hw, f"K={key:06x} P={pt:06x}: got {got:06x} exp {hw:06x}"
+        assert got_k == kregs, "key registers not restored"
+        # ciphertext as defined in the paper = halves swapped
+        assert ((got & (2**H - 1)) << H | got >> H) == c
+
+
+@cocotb.test()
+async def test_busy_ignores_inputs(dut):
+    """Shifting / start while busy must not disturb a running encryption."""
+    await reset(dut)
+    key, pt = 0x0F1E2D, 0x3C4B5A
+    c, hw, _ = expected(key, pt)
+    await shift_in(dut, key)
+    await shift_in(dut, pt)
+    dut.ui_in.value = START
+    await ClockCycles(dut.clk, 1)
+    dut.ui_in.value = SHIFT | SIN | START     # garbage while busy
+    await ClockCycles(dut.clk, 10)
+    dut.ui_in.value = 0
+    for _ in range(100):
+        await ClockCycles(dut.clk, 1)
+        if int(dut.uo_out.value) & 0x04:
+            break
+    await shift_out(dut)                      # key regs
+    assert await shift_out(dut) == hw
