@@ -10,7 +10,7 @@ project:
   tiles: "1x1"
 
   # Tip: include your GitHub username to keep the name unique, e.g. tt_um_<user>_sea
-  top_module:  "tt_um_sea_cipher"
+  top_module:  "tt_um_priyaasuti_sea"
 
   source_files:
     - "project.v"
